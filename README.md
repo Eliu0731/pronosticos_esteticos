@@ -4,7 +4,7 @@
 
 Este cuaderno de Colab hace mapas de **temperatura** y **lluvia** pronosticadas para la República Dominicana, con estilo de póster.
 
-- **Modelos:** NOAA GFS 0,25° o ECMWF IFS 0,25° (datos abiertos). El modelo se elige en un panel.
+- **Modelos:** NOAA GFS 0,25° o ECMWF IFS 0,25° (datos abiertos), o **los dos lado a lado** en la misma imagen y con la misma escala de colores. El modelo se elige en un panel.
 - **Temperatura a 2 m:** puedes elegir de 1 a 3 horas locales. El campo se ajusta al relieve con una malla de 250 m y una tasa de −6,5 °C/km.
 - **Lluvia:** acumulado de 24, 48 o 72 h, desde las 8:00 a. m. del día elegido.
 - **Salidas:** un PNG listo para publicar y un GeoTIFF en UTM 19N, con valores en °C o mm, que puedes abrir en QGIS.
@@ -18,10 +18,12 @@ Este cuaderno de Colab hace mapas de **temperatura** y **lluvia** pronosticadas 
 - [NOAA NOMADS (GFS)](https://nomads.ncep.noaa.gov/)
 - [ECMWF Open Data](https://www.ecmwf.int/en/forecasts/datasets/open-data) (CC BY 4.0)
 - [Terrain Tiles en AWS](https://registry.opendata.aws/terrain-tiles/)
-- [geoBoundaries](https://www.geoboundaries.org/)
+- Límites: capa de provincias del IGN-JJHM / ONE (`rd_prov_20230913`), en `provincias.gpkg`
 - Tipografías: Playfair Display, Libre Baskerville e IBM Plex Mono (OFL)
 
 Son pronósticos de modelos globales, no observaciones.
+
+Créditos: @elisaury suárez
 
 ## Ejemplos
 

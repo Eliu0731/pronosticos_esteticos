@@ -28,6 +28,8 @@ VIEW = (176000, 580000, 1935000, 2225000)   # encuadre del mapa
 UT = Transformer.from_crs(4326, 32619, always_xy=True)
 TU = Transformer.from_crs(32619, 4326, always_xy=True)
 SES = requests.Session(); SES.headers['User-Agent'] = 'pronosticos_esteticos (Colab)'
+AUTOR = '@elisaury suárez'                  # créditos del mapa (abajo a la derecha)
+NOMBRE_MODELO = {'GFS': 'GFS de NOAA', 'ECMWF': 'IFS del ECMWF'}
 
 # ---------- tipografías ----------
 FONTS = {'title': 'playfair-display@5.1.1/files/playfair-display-latin-900-normal',
@@ -40,22 +42,38 @@ def setup_fonts():
     for k, p in FONTS.items():
         out = os.path.join(CACHE, p.split('/')[-1] + '.ttf')
         if not os.path.exists(out):
-            r = SES.get(f'https://cdn.jsdelivr.net/npm/@fontsource/{p}.woff2', timeout=60); r.raise_for_status()
-            f = TTFont(io.BytesIO(r.content)); f.flavor = None; f.save(out)
+            try:
+                r = SES.get(f'https://cdn.jsdelivr.net/npm/@fontsource/{p}.woff2', timeout=60); r.raise_for_status()
+                f = TTFont(io.BytesIO(r.content)); f.flavor = None; f.save(out)
+            except Exception as e:                  # sin red: DejaVu, para que el mapa salga igual
+                print('Tipografía no disponible, se usa DejaVu:', p.split('/')[0], '-', type(e).__name__)
+                paths[k] = fm.findfont('DejaVu Serif:bold' if k == 'title' else 'DejaVu Serif'); continue
         fm.fontManager.addfont(out); paths[k] = out
     return paths
 
-# ---------- límites (geoBoundaries) ----------
-def _gb(iso, adm):
-    out = os.path.join(CACHE, f'gb_{iso}_{adm}.geojson')
-    if not os.path.exists(out):
-        meta = SES.get(f'https://www.geoboundaries.org/api/current/gbOpen/{iso}/{adm}/', timeout=60).json()
-        r = SES.get(meta['simplifiedGeometryGeoJSON'], timeout=120); r.raise_for_status()
-        open(out, 'wb').write(r.content)
-    return gpd.read_file(out).to_crs(32619)
+# ---------- límites: tu capa de provincias (IGN, rd_prov_20230913) ----------
+# Viene en el repositorio (provincias.gpkg). Si el cuaderno corre sin el repositorio, se baja de GitHub o de tu Drive.
+PROVINCIAS = os.environ.get('PRONO_PROVINCIAS', '')
+PROV_URL = 'https://raw.githubusercontent.com/Eliu0731/pronosticos_esteticos/main/provincias.gpkg'
+PROV_DRIVE_ID = '1Xt9pix76V0L86p2fW6mZY4jW_I1EDHbd'
+PROV_CAPA = 'rd_prov_20230913'
+def _archivo_provincias():
+    for p in (PROVINCIAS, 'provincias.gpkg', os.path.join(os.path.dirname(os.path.abspath(globals().get('__file__', 'x'))), 'provincias.gpkg'),
+              os.path.join(CACHE, 'provincias.gpkg')):
+        if p and os.path.exists(p): return p
+    out = os.path.join(CACHE, 'provincias.gpkg')
+    for url, kw in ((PROV_URL, {}), ('https://drive.usercontent.google.com/download', {'params': {'id': PROV_DRIVE_ID, 'export': 'download', 'confirm': 't'}})):
+        try:
+            r = SES.get(url, timeout=180, **kw); r.raise_for_status()
+            if r.content[:15].startswith(b'SQLite format 3'):
+                open(out, 'wb').write(r.content); return out
+        except Exception: pass
+    raise RuntimeError('No pude bajar la capa de provincias. Sube provincias.gpkg a la carpeta del cuaderno.')
 def boundaries():
-    do0 = _gb('DOM', 'ADM0'); do1 = _gb('DOM', 'ADM1'); ht0 = _gb('HTI', 'ADM0')
-    return do0.geometry.union_all(), do1, ht0.geometry.union_all()
+    """(país, provincias, Haití). País y provincias salen de tu capa; Haití no está en ella y se marca con el relieve."""
+    prv = gpd.read_file(_archivo_provincias(), layer=PROV_CAPA).to_crs(32619)
+    prv['geometry'] = prv.geometry.simplify(60, preserve_topology=True)
+    return prv.geometry.union_all(), prv, None
 
 # ---------- relieve (Terrain Tiles de AWS, Terrarium) ----------
 def dem():
@@ -237,10 +255,23 @@ def save_tif(arr, path, desc):
                        transform=from_origin(EXT[0], EXT[3], RES, RES), compress='deflate', nodata=-9999) as o:
         o.write(arr.astype('float32'), 1); o.set_band_description(1, desc)
 
-def render(kind, fields, titles, run, model, day, fonts, Z, B, out_png, extra=''):
+def render(kind, fields, titles, run, model, day, fonts, Z, B, out_png, extra='', comparar=False):
+    """run y model pueden ser listas (uno por mapa) cuando se comparan modelos lado a lado."""
+    runs = run if isinstance(run, (list, tuple)) else [run]*len(fields)
+    models = model if isinstance(model, (list, tuple)) else [model]*len(fields)
+    unicos = list(dict.fromkeys(models))
     DO, PRV, HT = B; H, W = Z.shape; tf = from_origin(EXT[0], EXT[3], RES, RES)
     rz = lambda g: rasterize([(g, 1)], out_shape=(H, W), transform=tf, fill=0, dtype='uint8').astype(bool)
-    mDO, mHT = rz(DO), rz(HT)
+    mDO = rz(DO)
+    if HT is not None: mHT = rz(HT)
+    else:                                   # Haití: tierra (relieve > 0) al oeste del borde de tu capa, fila por fila
+        tierra = np.nan_to_num(Z, nan=0) > 0.5; mHT = np.zeros_like(mDO)
+        xs_ = EXT[0] + (np.arange(W)+.5)*RES
+        for i in range(H):
+            cols = np.where(mDO[i])[0]
+            lim = cols.min() - 2 if cols.size else int((250000 - EXT[0])/RES)
+            mHT[i, :max(lim, 0)] = tierra[i, :max(lim, 0)]
+        mHT &= ~mDO
     d = gaussian_filter(np.where(np.isnan(Z), 0, Z), 0.8)
     gy, gx = np.gradient(d*2.2, RES); az, alt = np.radians(315), np.radians(40)
     sl = np.arctan(np.hypot(gx, gy)); asp = np.arctan2(-gx, gy)
@@ -278,15 +309,25 @@ def render(kind, fields, titles, run, model, day, fonts, Z, B, out_png, extra=''
     SER, MONO = 'Libre Baskerville', 'IBM Plex Mono'
     title = (f'Temperatura pronosticada para el {fecha_larga(day)}' if kind == 'T'
              else f'Lluvia pronosticada desde el {fecha_larga(day)}')
-    T_(100, 64, f'PRONÓSTICO {model}  ·  REPÚBLICA DOMINICANA', color=RED, fontfamily=MONO, fontsize=pt(24), va='center')
+    T_(100, 64, f"PRONÓSTICO {' Y '.join(unicos)}  ·  REPÚBLICA DOMINICANA", color=RED, fontfamily=MONO, fontsize=pt(24), va='center')
     T_(100, 140, title, color=INK, fontproperties=fm.FontProperties(fname=fonts['title'], size=pt(70 if n > 1 else 72)), va='center')
-    runl = run + dt.timedelta(hours=TZ)
-    src = 'GFS de NOAA (celdas de unos 27 km)' if model == 'GFS' else 'IFS del ECMWF (celdas de unos 25 km)'
-    if kind == 'T':
-        sub = (f'Temperatura del aire a 2 metros (hora local). Modelo {src}, corrida del {fecha_larga(runl)} a las {hora_local(runl.hour)}, '
-               f'ajustado al relieve a razón de 6,5 °C por kilómetro de altura.')
+    def _corrida(m, r):
+        rl = r + dt.timedelta(hours=TZ); return f'{NOMBRE_MODELO[m]} (corrida del {rl:%d/%m} a las {hora_local(rl.hour)})'
+    if len(unicos) == 1:
+        rl = runs[0] + dt.timedelta(hours=TZ)
+        src = 'GFS de NOAA (celdas de unos 27 km)' if unicos[0] == 'GFS' else 'IFS del ECMWF (celdas de unos 25 km)'
+        modtxt = f'Modelo {src}, corrida del {fecha_larga(rl)} a las {hora_local(rl.hour)}'
     else:
-        sub = (f'Lluvia acumulada en milímetros, {extra}. Modelo {src}, corrida del {fecha_larga(runl)} a las {hora_local(runl.hour)}')
+        vistos = list(dict.fromkeys(zip(models, runs)))
+        partes = [_corrida(m, r) for m, r in vistos]
+        modtxt = 'Modelos ' + ', '.join(partes[:-1]) + (' e ' if partes[-1].startswith('I') else ' y ') + partes[-1]
+    if kind == 'T':
+        sub = (f'Temperatura del aire a 2 metros (hora local). {modtxt}, '
+               + ('ajustada al relieve (6,5 °C por km).' if len(unicos) > 1 else
+                  'ajustado al relieve a razón de 6,5 °C por kilómetro de altura.'))
+    else:
+        sub = f'Lluvia acumulada en milímetros, {extra}. {modtxt}' + ('' if modtxt.endswith('.') else '.')
+
     for i, l in enumerate(textwrap.wrap(sub, 128)): T_(100, 212+i*38, l, color=GRAY, fontfamily=SER, fontsize=pt(24), va='center')
     for k, (F, tit) in enumerate(zip(fields, titles)):
         px = 100 + k*(PW+gap)
@@ -325,7 +366,7 @@ def render(kind, fields, titles, run, model, day, fonts, Z, B, out_png, extra=''
             else 'Líneas finas: 1, 5, 10, 20, 40 y 75 mm. Gris claro: menos de 0,5 mm. Los números son milímetros en cada ciudad.')
     for i, l in enumerate(textwrap.wrap(note, NW)): T_(LX, CY+134+i*32, l, color=GRAY, fontfamily=SER, style='italic', fontsize=pt(19), va='center')
     T_(TX, TY, 'CIUDAD', color=GRAY, fontfamily=MONO, fontsize=pt(20), va='center')
-    heads = [t.split(' · ')[0] for t in titles] if kind == 'T' else ['MM']
+    heads = (unicos if comparar else [t.split(' · ')[0] for t in titles] if kind == 'T' else ['MM'])
     for c, hd in enumerate(heads): T_(TX+430+c*150, TY, hd.upper(), color=GRAY, fontfamily=MONO, fontsize=pt(17), va='center', ha='right')
     order = np.argsort([-v for v in vals[-1]])
     for r, i in enumerate(order):
@@ -336,9 +377,12 @@ def render(kind, fields, titles, run, model, day, fonts, Z, B, out_png, extra=''
             T_(TX+430+c*150, y, s, color=INK, fontfamily=MONO, fontsize=pt(20), va='center', ha='right')
     FY = Hh - 120
     fig.add_artist(plt.Line2D([100/Wc, 2300/Wc], [1-FY/Hh]*2, color=LINE, lw=1.6))
-    data = 'NOAA GFS 0,25°' if model == 'GFS' else 'ECMWF IFS 0,25° (datos abiertos)'
-    T_(100, FY+38, f'DATOS  {data}, corrida {run:%d/%m/%Y %H} UTC · Relieve: Terrain Tiles (AWS) · Límites: geoBoundaries',
+    nom = {'GFS': 'NOAA GFS 0,25°', 'ECMWF': 'ECMWF IFS 0,25° (datos abiertos)'}
+    data = ' · '.join(f'{nom[m]}, corrida {r:%d/%m/%Y %H} UTC' for m, r in dict.fromkeys(zip(models, runs)))
+    T_(100, FY+38, f'DATOS  {data} · Relieve: Terrain Tiles (AWS) · Límites: IGN-JJHM / ONE',
        color=GRAY, fontfamily=MONO, fontsize=pt(17), va='center')
+    if AUTOR:
+        T_(2300, FY+38, AUTOR, color=INK, fontfamily=MONO, fontsize=pt(20), va='center', ha='right')
     foot = ('Ajuste al relieve: la temperatura del modelo se corrige con la altura real del terreno (malla de 250 m). Es un pronóstico, no una observación. UTM 19N.'
             if kind == 'T' else 'La lluvia del modelo se interpola a una malla de 250 m, sin corrección por relieve. Es un pronóstico, no una observación. UTM 19N.')
     T_(100, FY+80, foot, color=GRAY, fontfamily=SER, style='italic', fontsize=pt(18.5), va='center')
@@ -347,31 +391,55 @@ def render(kind, fields, titles, run, model, day, fonts, Z, B, out_png, extra=''
 
 # ---------- función principal ----------
 def generar(modelo='GFS', variable='Temperatura', dia=None, horas=(5, 14), dias_lluvia=1, carpeta='salidas'):
+    """modelo: 'GFS', 'ECMWF' o 'Ambos' (dos mapas lado a lado, uno por modelo y con la misma escala).
+    Con 'Ambos' y temperatura sale una imagen por hora elegida."""
     os.makedirs(carpeta, exist_ok=True)
     fonts = setup_fonts(); B = boundaries(); Z = dem()
     today_local = (dt.datetime.utcnow() + dt.timedelta(hours=TZ)).date()
     dia = dia or today_local + dt.timedelta(days=1)
-    tag = f"{modelo.lower()}_{dia:%Y%m%d}"
+    ambos = str(modelo).lower() in ('ambos', 'los dos', 'gfs y ecmwf', 'gfs+ecmwf')
+    modelos = ['GFS', 'ECMWF'] if ambos else [modelo]
+    tag = f"{'gfs_ecmwf' if ambos else modelo.lower()}_{dia:%Y%m%d}"
+    pngs, tifs, tablas, corridas = [], [], [], {}
     if variable == 'Temperatura':
         horas = sorted(horas)[:3]
         valid = [dt.datetime(dia.year, dia.month, dia.day, h) - dt.timedelta(hours=TZ) for h in horas]
-        run, steps, F = temperature_fields(modelo, valid, Z)
-        titles = [f'{hora_local(h)}' for h in horas]
-        png = os.path.join(carpeta, f'temperatura_{tag}.png')
-        tabla = render('T', F, titles, run, modelo, dia, fonts, Z, B, png)
-        tifs = []
-        for h, f_, s in zip(horas, F, steps):
-            p = os.path.join(carpeta, f'temperatura_{tag}_{h:02d}h.tif'); tifs.append(p)
-            save_tif(f_, p, f'Temperatura 2 m (°C), {modelo} corrida {run:%Y-%m-%d %H} UTC, paso +{s} h, ajuste 6.5 °C/km')
+        res = {m: temperature_fields(m, valid, Z) for m in modelos}          # m -> (corrida, pasos, campos)
+        for m, (run, steps, F) in res.items():
+            corridas[m] = run
+            for h, f_, s in zip(horas, F, steps):
+                p = os.path.join(carpeta, f'temperatura_{m.lower()}_{dia:%Y%m%d}_{h:02d}h.tif'); tifs.append(p)
+                save_tif(f_, p, f'Temperatura 2 m (°C), {m} corrida {run:%Y-%m-%d %H} UTC, paso +{s} h, ajuste 6.5 °C/km')
+        if ambos:
+            for k, h in enumerate(horas):
+                png = os.path.join(carpeta, f'temperatura_{tag}_{h:02d}h.png')
+                tablas.append(render('T', [res[m][2][k] for m in modelos],
+                                     [f'{NOMBRE_MODELO[m]} · {hora_local(h)}' for m in modelos],
+                                     [res[m][0] for m in modelos], modelos, dia, fonts, Z, B, png, comparar=True))
+                pngs.append(png)
+        else:
+            run, steps, F = res[modelo]
+            png = os.path.join(carpeta, f'temperatura_{tag}.png')
+            tablas.append(render('T', F, [f'{hora_local(h)}' for h in horas], run, modelo, dia, fonts, Z, B, png))
+            pngs.append(png)
     else:
         t0 = dt.datetime(dia.year, dia.month, dia.day, 8) - dt.timedelta(hours=TZ)
         t1 = t0 + dt.timedelta(days=int(dias_lluvia))
-        run, (s0, s1), P = precip_field(modelo, t0, t1)
         fin = (t1 + dt.timedelta(hours=TZ))
         extra = f'de las 8:00 a. m. del {fecha_larga(dia)} a las 8:00 a. m. del {fecha_larga(fin)}'
-        titles = [f'{int(dias_lluvia)*24} horas']
+        res = {}
+        for m in modelos:
+            run, (s0, s1), P = precip_field(m, t0, t1); res[m] = (run, P); corridas[m] = run
+            p = os.path.join(carpeta, f'lluvia_{m.lower()}_{dia:%Y%m%d}_{int(dias_lluvia)*24}h.tif'); tifs.append(p)
+            save_tif(P, p, f'Lluvia acumulada (mm), {m} corrida {run:%Y-%m-%d %H} UTC, pasos +{s0} a +{s1} h')
         png = os.path.join(carpeta, f'lluvia_{tag}_{int(dias_lluvia)*24}h.png')
-        tabla = render('P', [P], titles, run, modelo, dia, fonts, Z, B, png, extra=extra)
-        p = os.path.join(carpeta, f'lluvia_{tag}_{int(dias_lluvia)*24}h.tif'); tifs = [p]
-        save_tif(P, p, f'Lluvia acumulada (mm), {modelo} corrida {run:%Y-%m-%d %H} UTC, pasos +{s0} a +{s1} h')
-    return dict(png=png, tifs=tifs, tabla=tabla, corrida=run)
+        if ambos:
+            tablas.append(render('P', [res[m][1] for m in modelos],
+                                 [f'{NOMBRE_MODELO[m]} · {int(dias_lluvia)*24} horas' for m in modelos],
+                                 [res[m][0] for m in modelos], modelos, dia, fonts, Z, B, png, extra=extra, comparar=True))
+        else:
+            tablas.append(render('P', [res[modelo][1]], [f'{int(dias_lluvia)*24} horas'], res[modelo][0], modelo,
+                                 dia, fonts, Z, B, png, extra=extra))
+        pngs.append(png)
+    return dict(png=pngs[0], pngs=pngs, tifs=tifs, tabla=tablas[0], tablas=tablas,
+                corrida=corridas[modelos[0]], corridas=corridas)
